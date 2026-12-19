@@ -242,7 +242,8 @@ export function registerTools(server: McpServer, ynab: YnabService, allowWrites:
       title: 'List categories',
       description:
         'List budget categories grouped by category group, with the amount budgeted, the activity and the ' +
-        'remaining balance for the current month, plus goal progress where a goal is set.',
+        'remaining balance for the current month, plus each category’s target (goal) where one is set: its type, ' +
+        'amount, due date, how often it repeats, progress, and whether it is snoozed this month.',
       inputSchema: {
         budget_id: budgetIdSchema,
         include_hidden: z.boolean().optional().describe('Include hidden categories. Defaults to false.'),
@@ -257,15 +258,24 @@ export function registerTools(server: McpServer, ynab: YnabService, allowWrites:
     'get_category',
     {
       title: 'Get category',
-      description: 'Get one category by id, including its assigned amount, activity, balance, and any target.',
+      description:
+        'Get one category by id, including its assigned amount, activity, balance, and its target (goal) in full: ' +
+        'type, amount, due date, how often it repeats, set-aside or refill, progress this period, and whether it ' +
+        'is snoozed. Pass month to see that month’s figures and target progress, for example a past month.',
       inputSchema: {
         budget_id: budgetIdSchema,
         category_id: z.string().describe('Category id from list_categories.'),
+        month: z
+          .string()
+          .optional()
+          .describe('Budget month (current, YYYY-MM, or YYYY-MM-DD). Omit for the current month.'),
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async ({ budget_id, category_id }) =>
-      run(() => ynab.getCategory(ynab.budgetId(budget_id), category_id)),
+    async ({ budget_id, category_id, month }) =>
+      run(() =>
+        ynab.getCategory(ynab.budgetId(budget_id), category_id, month !== undefined ? normalizeMonth(month) : undefined),
+      ),
   );
 
   server.registerTool(
@@ -767,8 +777,9 @@ export function registerTools(server: McpServer, ynab: YnabService, allowWrites:
       title: 'Edit category',
       description:
         'Edit an existing category: rename it, set its note, move it to another category group, or set a monthly ' +
-        'goal target. To change the amount assigned for a month, use set_category_budget or move_money instead. ' +
-        '(The API cannot delete categories.)',
+        'goal target. For weekly or yearly targets, set-aside versus refill, or removing a target, use ' +
+        'set_category_target and remove_category_target. To change the amount assigned for a month, use ' +
+        'set_category_budget or move_money instead. (The API cannot delete, hide or unhide categories.)',
       inputSchema: {
         budget_id: budgetIdSchema,
         category_id: z.string().describe('The category to edit. Get this from list_categories.'),
@@ -797,6 +808,71 @@ export function registerTools(server: McpServer, ynab: YnabService, allowWrites:
           ...(goal_target_date !== undefined ? { goalTargetDate: goal_target_date } : {}),
         }),
       ),
+  );
+
+  server.registerTool(
+    'set_category_target',
+    {
+      title: 'Set category target',
+      description:
+        'Create or change a category’s target (goal). With frequency, this sets a repeating "Needed for spending" ' +
+        'target of target_amount and replaces any target the category already has: weekly (no target_date), ' +
+        'monthly (target_date optional, the date it is next due), or yearly (target_date required, the date it is ' +
+        'next due). Without frequency, it changes the amount (and target_date if given) of the existing target, or ' +
+        'creates a monthly target if there is none. rollover picks how a new month starts: "set_aside" asks for ' +
+        'the full amount again each period, "refill" counts money left over from before. Credit card payment ' +
+        'categories and loan categories take neither frequency nor rollover. Read the current target first with ' +
+        'get_category. YNAB’s public API cannot snooze a target; the snoozed field in reads shows one snoozed in the app.',
+      inputSchema: {
+        budget_id: budgetIdSchema,
+        category_id: z.string().describe('The category whose target to set. Get this from list_categories.'),
+        target_amount: z
+          .number()
+          .positive()
+          .describe('Target amount in currency units, e.g. 300 for $300. Must be more than 0.'),
+        frequency: z
+          .enum(['monthly', 'weekly', 'yearly'])
+          .optional()
+          .describe('Make it a repeating target with this cadence. Omit to keep the existing cadence.'),
+        target_date: z
+          .string()
+          .regex(DATE_RE, 'Use YYYY-MM-DD')
+          .optional()
+          .describe('Due date (YYYY-MM-DD). Required for yearly, not allowed for weekly.'),
+        rollover: z
+          .enum(['set_aside', 'refill'])
+          .optional()
+          .describe('"set_aside": set aside another target_amount each period. "refill": refill up to target_amount.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ budget_id, category_id, target_amount, frequency, target_date, rollover }) =>
+      run(() =>
+        ynab.setCategoryTarget(ynab.budgetId(budget_id), category_id, {
+          targetMilliunits: toMilliunits(target_amount),
+          ...(frequency !== undefined ? { frequency } : {}),
+          ...(target_date !== undefined ? { targetDate: target_date } : {}),
+          ...(rollover !== undefined ? { needsWholeAmount: rollover === 'set_aside' } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    'remove_category_target',
+    {
+      title: 'Remove category target',
+      description:
+        'Remove a category’s target (goal) entirely. The category and the money in it stay; only the target goes. ' +
+        'To snooze a target for one month instead, the user has to do that in the YNAB app, because the public API ' +
+        'has no snooze.',
+      inputSchema: {
+        budget_id: budgetIdSchema,
+        category_id: z.string().describe('The category whose target to remove. Get this from list_categories.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ budget_id, category_id }) =>
+      run(() => ynab.removeCategoryTarget(ynab.budgetId(budget_id), category_id)),
   );
 
   server.registerTool(

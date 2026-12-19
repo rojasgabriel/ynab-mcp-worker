@@ -83,9 +83,17 @@ assert.ok(tool('merge_payees').inputSchema.properties.merges.items.properties.so
 assert.doesNotMatch(tool('update_payee').description, /effectively merges/);
 assert.ok(tool('list_payees').inputSchema.properties.query, 'list_payees query filter');
 
+// Targets: get_category takes a month, and the target tools advertise their options.
+assert.ok(tool('get_category').inputSchema.properties.month, 'get_category month');
+const targetProps = tool('set_category_target').inputSchema.properties;
+assert.deepEqual(targetProps.frequency.enum, ['monthly', 'weekly', 'yearly']);
+assert.deepEqual(targetProps.rollover.enum, ['set_aside', 'refill']);
+assert.match(tool('set_category_target').description, /cannot snooze/);
+assert.ok(tool('remove_category_target').inputSchema.properties.category_id, 'remove_category_target schema');
+
 // A read-only deployment advertises none of the write tools.
 const readOnly = await listTools(false);
-for (const name of [...Object.keys(props), 'merge_payees', 'create_payee']) assert.ok(!readOnly.has(name), `${name} advertised without writes enabled`);
+for (const name of [...Object.keys(props), 'merge_payees', 'create_payee', 'set_category_target', 'remove_category_target']) assert.ok(!readOnly.has(name), `${name} advertised without writes enabled`);
 
 // Exercise the new routes through tools/call, including the optional route selectors.
 const payee = { id: 'p', name: 'Bakery', transfer_account_id: null };
@@ -168,6 +176,77 @@ try {
   assert.deepEqual(new Set(calls.map(({ route }) => route)), new Set(routes.keys()));
 } finally {
   await Promise.all([reader.close(), writer.close()]);
+}
+
+// Targets end to end: reads describe the target in plain terms, writes send the PATCH YNAB documents.
+{
+  const goal = {
+    id: 'c', name: 'Rent', budgeted: 150000, activity: 0, balance: 150000,
+    goal_type: 'NEED', goal_target: 150000, goal_target_date: '2026-11-01', goal_cadence: 1,
+    goal_cadence_frequency: 1, goal_day: null, goal_needs_whole_amount: true, goal_percentage_complete: 100,
+    goal_under_funded: 0, goal_overall_funded: 150000, goal_overall_left: 0, goal_months_to_budget: 1,
+    goal_creation_month: '2026-01-01', goal_snoozed_at: null,
+  };
+  const patches = [];
+  globalThis.fetch = async (url, init) => {
+    const { pathname } = new URL(url);
+    const route = `${init.method} ${pathname}`;
+    if (route === 'GET /v1/plans') return Response.json({ data: { plans: [] } });
+    if (route === 'GET /v1/plans/b/months/2026-10-01/categories/c') {
+      return Response.json({ data: { category: { ...goal, goal_snoozed_at: '2026-10-03T12:00:00Z' } } });
+    }
+    if (route === 'PATCH /v1/plans/b/categories/c') {
+      const { category } = JSON.parse(init.body);
+      patches.push(category);
+      const removed = category.goal_target === null;
+      return Response.json({ data: { category: removed ? { ...goal, goal_type: null } : goal } });
+    }
+    assert.fail(`unexpected request ${route}`);
+  };
+  const reader = await connectClient(false);
+  const writer = await connectClient(true);
+  const call = async (name, args, client = writer) => {
+    const result = await client.callTool({ name, arguments: { budget_id: 'b', category_id: 'c', ...args } });
+    return { error: result.isError ? result.content[0].text : undefined, body: result.isError ? undefined : JSON.parse(result.content[0].text) };
+  };
+  try {
+    const { body: past } = await call('get_category', { month: '2026-10' }, reader);
+    assert.equal(past.month, '2026-10-01');
+    assert.equal(past.goal.repeats, 'every month');
+    assert.equal(past.goal.due, 'last day of the month');
+    assert.equal(past.goal.rollover, 'set aside another');
+    assert.equal(past.goal.target, '$150.00');
+    assert.equal(past.goal.snoozed, true);
+    assert.equal(past.goal.snoozed_at, '2026-10-03T12:00:00Z');
+
+    const { body: set } = await call('set_category_target', {
+      target_amount: 150, frequency: 'monthly', target_date: '2026-11-01', rollover: 'refill',
+    });
+    assert.deepEqual(patches.at(-1), {
+      goal_target: 150000, goal_frequency: 'monthly', goal_target_date: '2026-11-01', goal_needs_whole_amount: false,
+    });
+    assert.equal(set.updated, true);
+    assert.equal(set.goal.snoozed, false);
+
+    await call('set_category_target', { target_amount: 20.5 });
+    assert.deepEqual(patches.at(-1), { goal_target: 20500 });
+
+    // Invalid cadences fail before any request goes out.
+    const before = patches.length;
+    assert.match((await call('set_category_target', { target_amount: 100, frequency: 'yearly' })).error, /yearly target needs target_date/);
+    assert.match(
+      (await call('set_category_target', { target_amount: 100, frequency: 'weekly', target_date: '2026-11-01' })).error,
+      /weekly target cannot have a target date/,
+    );
+    assert.ok((await call('set_category_target', { target_amount: 0 })).error, 'a zero target is refused');
+    assert.equal(patches.length, before);
+
+    const { body: removed } = await call('remove_category_target', {});
+    assert.deepEqual(patches.at(-1), { goal_target: null });
+    assert.equal(removed.goal, null);
+  } finally {
+    await Promise.all([reader.close(), writer.close()]);
+  }
 }
 
 console.log(`schema checks passed (${tools.size} tools advertised with writes, ${readOnly.size} read-only)`);
