@@ -108,10 +108,56 @@ interface Category {
   activity: number;
   balance: number;
   goal_type?: string | null;
-  goal_target?: number;
-  goal_target_month?: string;
-  goal_percentage_complete?: number;
-  goal_under_funded?: number;
+  goal_target?: number | null;
+  goal_target_month?: string | null;
+  goal_target_date?: string | null;
+  goal_percentage_complete?: number | null;
+  goal_under_funded?: number | null;
+  goal_needs_whole_amount?: boolean | null;
+  goal_day?: number | null;
+  goal_cadence?: number | null;
+  goal_cadence_frequency?: number | null;
+  goal_creation_month?: string | null;
+  goal_months_to_budget?: number | null;
+  goal_overall_funded?: number | null;
+  goal_overall_left?: number | null;
+  goal_snoozed_at?: string | null;
+}
+
+/** YNAB's goal_type codes, in the words the YNAB apps use for each target. */
+const GOAL_TYPE_NAMES: Record<string, string> = {
+  TB: 'Have a balance of (Target Category Balance)',
+  TBD: 'Have a balance of, by date (Target Category Balance by Date)',
+  MF: 'Monthly funding',
+  NEED: 'Needed for spending (Plan Your Spending)',
+  DEBT: 'Debt payment',
+};
+
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+/**
+ * Turn goal_cadence / goal_cadence_frequency into words. Cadences 0, 1, 2 and
+ * 13 repeat every cadence x frequency; 3-12 mean every 2-11 months and 14
+ * means every 2 years, with the frequency ignored.
+ */
+export function describeCadence(cadence?: number | null, frequency?: number | null): string | undefined {
+  if (cadence == null) return undefined;
+  const n = frequency && frequency > 1 ? frequency : 1;
+  const every = (unit: string) => (n === 1 ? `every ${unit}` : `every ${n} ${unit}s`);
+  if (cadence === 0) return 'does not repeat';
+  if (cadence === 1) return every('month');
+  if (cadence === 2) return every('week');
+  if (cadence === 13) return every('year');
+  if (cadence >= 3 && cadence <= 12) return `every ${cadence - 1} months`;
+  if (cadence === 14) return 'every 2 years';
+  return undefined;
+}
+
+/** goal_day means a weekday for weekly targets and a day of the month otherwise. */
+function describeDueDay(cadence?: number | null, day?: number | null): string | undefined {
+  if (cadence == null || cadence === 0) return undefined;
+  if (cadence === 2) return day != null ? WEEKDAYS[day] : undefined;
+  return day == null ? 'last day of the month' : `day ${day} of the month`;
 }
 
 interface CategoryGroup {
@@ -336,12 +382,20 @@ export class YnabService {
     return this.#formatAccount(account, currency);
   }
 
-  async getCategory(budgetId: string, categoryId: string): Promise<unknown> {
+  /**
+   * One category. With a month, YNAB returns that month's assigned, activity
+   * and available amounts and the target's progress as of that month, which
+   * is how to look at a past (or future) month's figures for one category.
+   */
+  async getCategory(budgetId: string, categoryId: string, month?: string): Promise<unknown> {
+    const path = month
+      ? `/plans/${enc(budgetId)}/months/${enc(month)}/categories/${enc(categoryId)}`
+      : `/plans/${enc(budgetId)}/categories/${enc(categoryId)}`;
     const [currency, { category }] = await Promise.all([
       this.currencyFor(budgetId),
-      this.#get<{ category: Category }>(`/plans/${enc(budgetId)}/categories/${enc(categoryId)}`),
+      this.#get<{ category: Category }>(path),
     ]);
-    return this.#formatCategory(category, currency);
+    return month ? { month, ...this.#formatCategory(category, currency) } : this.#formatCategory(category, currency);
   }
 
   async listAccounts(budgetId: string, includeClosed: boolean): Promise<unknown> {
@@ -394,7 +448,7 @@ export class YnabService {
         .filter((c) => c.balance < 0)
         .map((c) => ({ name: c.name, id: c.id, balance: this.money(c.balance, currency) })),
       underfunded_categories: live
-        .filter((c) => (c.goal_under_funded ?? 0) > 0)
+        .filter((c) => (c.goal_under_funded ?? 0) > 0 && !c.goal_snoozed_at)
         .map((c) => ({
           name: c.name,
           id: c.id,
@@ -1018,6 +1072,59 @@ export class YnabService {
     return { updated: true, id: data.category.id, name: data.category.name };
   }
 
+  /**
+   * Create or replace a category's target. YNAB's public API sets targets
+   * through the category PATCH: goal_target is the amount, goal_frequency
+   * makes it a repeating "Needed for spending" target, goal_target_date is
+   * the due date, and goal_needs_whole_amount picks "Set aside another"
+   * (true) or "Refill up to" (false).
+   */
+  async setCategoryTarget(
+    budgetId: string,
+    categoryId: string,
+    fields: {
+      targetMilliunits: number;
+      frequency?: 'monthly' | 'weekly' | 'yearly';
+      targetDate?: string | null;
+      needsWholeAmount?: boolean;
+    },
+  ): Promise<unknown> {
+    this.#assertWritable();
+    if (!(fields.targetMilliunits > 0)) {
+      throw new YnabError('The target amount must be more than 0. Use remove_category_target to remove a target.');
+    }
+    if (fields.frequency === 'weekly' && fields.targetDate) {
+      throw new YnabError('A weekly target cannot have a target date.');
+    }
+    if (fields.frequency === 'yearly' && !fields.targetDate) {
+      throw new YnabError('A yearly target needs target_date, the date it is next due.');
+    }
+    const body: Record<string, unknown> = { goal_target: fields.targetMilliunits };
+    if (fields.frequency !== undefined) body.goal_frequency = fields.frequency;
+    if (fields.targetDate !== undefined) body.goal_target_date = fields.targetDate;
+    if (fields.needsWholeAmount !== undefined) body.goal_needs_whole_amount = fields.needsWholeAmount;
+    return this.#patchCategoryGoal(budgetId, categoryId, body);
+  }
+
+  /** Remove a category's target. YNAB removes it when goal_target is null. */
+  async removeCategoryTarget(budgetId: string, categoryId: string): Promise<unknown> {
+    this.#assertWritable();
+    return this.#patchCategoryGoal(budgetId, categoryId, { goal_target: null });
+  }
+
+  async #patchCategoryGoal(budgetId: string, categoryId: string, body: Record<string, unknown>): Promise<unknown> {
+    const [currency, data] = await Promise.all([
+      this.currencyFor(budgetId),
+      this.#send<{ category: Category }>(
+        'PATCH',
+        `/plans/${enc(budgetId)}/categories/${enc(categoryId)}`,
+        { category: body },
+      ),
+    ]);
+    const formatted = this.#formatCategory(data.category, currency);
+    return { updated: true, ...formatted, ...('goal' in formatted ? {} : { goal: null }) };
+  }
+
   async createCategory(budgetId: string, name: string, categoryGroupId: string): Promise<unknown> {
     this.#assertWritable();
     const data = await this.#send<{ category: Category }>(
@@ -1167,20 +1274,36 @@ export class YnabService {
       activity: this.money(c.activity, currency),
       balance: this.money(c.balance, currency),
       balance_milliunits: c.balance,
-      ...(c.goal_type
-        ? {
-            goal: {
-              type: c.goal_type,
-              target: c.goal_target != null ? this.money(c.goal_target, currency) : undefined,
-              target_month: c.goal_target_month,
-              percent_complete: c.goal_percentage_complete,
-              under_funded:
-                c.goal_under_funded != null
-                  ? this.money(c.goal_under_funded, currency)
-                  : undefined,
-            },
-          }
+      ...(c.goal_type ? { goal: this.#formatGoal(c, currency) } : {}),
+    };
+  }
+
+  /**
+   * A category's target in plain terms. Raw YNAB has about thirty goal_*
+   * fields; this keeps the ones that answer "what is the target, when is it
+   * due, how far along is it, and is it snoozed".
+   */
+  #formatGoal(c: Category, currency: CurrencyFormat) {
+    const amount = (v: number | null | undefined) => (v != null ? this.money(v, currency) : undefined);
+    const repeats = describeCadence(c.goal_cadence, c.goal_cadence_frequency);
+    return {
+      type: c.goal_type,
+      type_name: c.goal_type ? GOAL_TYPE_NAMES[c.goal_type] : undefined,
+      target: amount(c.goal_target),
+      target_date: c.goal_target_date ?? c.goal_target_month ?? undefined,
+      ...(repeats ? { repeats } : {}),
+      ...(describeDueDay(c.goal_cadence, c.goal_day) ? { due: describeDueDay(c.goal_cadence, c.goal_day) } : {}),
+      ...(c.goal_needs_whole_amount != null
+        ? { rollover: c.goal_needs_whole_amount ? 'set aside another' : 'refill up to' }
         : {}),
+      percent_complete: c.goal_percentage_complete ?? undefined,
+      under_funded: amount(c.goal_under_funded),
+      funded_this_period: amount(c.goal_overall_funded),
+      left_this_period: amount(c.goal_overall_left),
+      months_left_in_period: c.goal_months_to_budget ?? undefined,
+      created_month: c.goal_creation_month ?? undefined,
+      snoozed: c.goal_snoozed_at != null,
+      ...(c.goal_snoozed_at ? { snoozed_at: c.goal_snoozed_at } : {}),
     };
   }
 

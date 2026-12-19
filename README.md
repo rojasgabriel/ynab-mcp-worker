@@ -32,7 +32,7 @@ Amounts in tool arguments and responses are ordinary currency (`-42.50`), not YN
 | `list_budgets` | Budgets the token can see |
 | `get_budget` | Budget metadata and resource counts |
 | `list_accounts`, `get_account` | Accounts and balances |
-| `list_categories`, `get_category` | Category groups and categories |
+| `list_categories`, `get_category` | Category groups and categories, with each target’s amount, due date, cadence, progress and snooze status. `get_category` also takes a `month` for past months |
 | `get_month_summary` | One month’s budget, activity, and balance |
 | `list_transactions` | Transactions, with optional filters including budget month |
 | `list_payees`, `get_payee` | Payees |
@@ -48,7 +48,10 @@ Amounts in tool arguments and responses are ordinary currency (`-42.50`), not YN
 Transactions: `create_transaction`, `update_transaction`, `bulk_update_transactions`, `delete_transaction`, `import_transactions`  
 Scheduled: `create_scheduled_transaction`, `update_scheduled_transaction`, `delete_scheduled_transaction`  
 Budget: `set_category_budget`, `move_money`, `update_category`, `create_category`, `create_category_group`, `update_category_group`  
+Targets: `set_category_target` (weekly, monthly or yearly; set aside or refill), `remove_category_target`  
 Accounts and payees: `create_account`, `create_payee`, `update_payee`, `merge_payees`
+
+YNAB’s public API cannot snooze a target or hide a category, so neither tool exists here. Reads show `snoozed: true` for a target snoozed in the YNAB app.
 
 Writes are gated twice: the Worker flag, and the OAuth scope on the Claude connection (`ynab:read` vs `ynab:write`). A read-only connection does not list write tools.
 
